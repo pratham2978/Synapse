@@ -1,7 +1,6 @@
 {
   "version": 2,
   "buildCommand": "",
-  "installCommand": "npm install --prefix backend --ignore-scripts",
   "outputDirectory": "f",
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api/index" },
