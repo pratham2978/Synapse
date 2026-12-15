@@ -352,8 +352,9 @@ app.delete("/api/dsa/questions", (req, res) => {
 });
 
 
+const os = require("os");
 const upload = multer({
-  dest: "uploads/",
+  dest: os.tmpdir(),
 });
 
 app.post("/upload", upload.single("resume"), async (req, res) => {
@@ -1938,16 +1939,20 @@ const spawnFlaskChatbot = () => {
   });
 };
 
-const port = process.env.PORT || 5000;
-const server = app.listen(port, "0.0.0.0", () => {
-  console.log(`Server Running On Port ${port}`);
+if (!process.env.VERCEL) {
+  const port = process.env.PORT || 5000;
+  const server = app.listen(port, "0.0.0.0", () => {
+    console.log(`Server Running On Port ${port}`);
 
-  ensurePythonDeps()
-    .then(() => {
-      spawnFlaskChatbot();
-    })
-    .catch((err) => {
-      console.error("[Backend] Error running ensurePythonDeps:", err.message);
-      spawnFlaskChatbot();
-    });
-});
+    ensurePythonDeps()
+      .then(() => {
+        spawnFlaskChatbot();
+      })
+      .catch((err) => {
+        console.error("[Backend] Error running ensurePythonDeps:", err.message);
+        spawnFlaskChatbot();
+      });
+  });
+}
+
+module.exports = app;

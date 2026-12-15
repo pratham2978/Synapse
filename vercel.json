@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "buildCommand": "",
+  "installCommand": "npm install --prefix backend --ignore-scripts",
+  "outputDirectory": "f",
+  "rewrites": [
+    { "source": "/api/(.*)", "destination": "/api/index" },
+    { "source": "/upload", "destination": "/api/index" },
+    { "source": "/chat", "destination": "/api/index" },
+    { "source": "/generate-timetable", "destination": "/api/index" }
+  ]
+}
