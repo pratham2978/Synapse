@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: synapse-ai-hackathon
+    name: SYNAPSE
     runtime: node
     rootDir: backend
     buildCommand: npm install
@@ -10,7 +10,7 @@ services:
         value: production
       - key: MONGODB_URI
         sync: false
-      - key: GEMINI_API_KEY
+      - key: GROQ_API_KEY
         sync: false
       - key: JWT_SECRET
         sync: false

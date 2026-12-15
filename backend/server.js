@@ -24,6 +24,51 @@ const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
 const User = require("./models/user");
 const JWT_SECRET = process.env.JWT_SECRET || "change_this_secret_in_env";
+const pdfParse = require("pdf-parse");
+
+const GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions";
+const GROQ_MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
+
+function getGroqApiKey() {
+  const key = process.env.GROQ_API_KEY;
+  if (!key || key === "YOUR_GROQ_API_KEY_HERE") return "";
+  return key.trim();
+}
+
+async function callGroqChat({ messages, temperature = 0.7, maxTokens = 2048, jsonMode = false }) {
+  const apiKey = getGroqApiKey();
+  if (!apiKey) {
+    throw new Error("GROQ_API_KEY is not configured");
+  }
+
+  const payload = {
+    model: GROQ_MODEL,
+    messages,
+    temperature,
+    max_tokens: maxTokens,
+  };
+
+  if (jsonMode) {
+    payload.response_format = { type: "json_object" };
+  }
+
+  const response = await fetch(GROQ_API_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${apiKey}`,
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    const errText = await response.text();
+    throw new Error(`Groq API Error (${response.status}): ${errText}`);
+  }
+
+  const data = await response.json();
+  return data.choices?.[0]?.message?.content || "";
+}
 
 const getPythonPath = () => {
   const fs = require("fs");
@@ -311,8 +356,12 @@ const upload = multer({
   dest: "uploads/",
 });
 
-app.post("/upload", upload.single("resume"), (req, res) => {
+app.post("/upload", upload.single("resume"), async (req, res) => {
   console.log("[Upload API] Incoming file:", req.file ? req.file.originalname : "none");
+  if (!req.file) {
+    return res.status(400).json({ success: false, error: "No resume file uploaded" });
+  }
+
   const filePath = req.file.path;
 
   // Extract user authorization token if present
@@ -328,44 +377,90 @@ app.post("/upload", upload.single("resume"), (req, res) => {
     }
   }
 
-  const pythonBin = getPythonPath();
-  exec(
-    `"${pythonBin}" python/resume_analyzer.py "${filePath}"`,
-    async (error, stdout, stderr) => {
-      if (error) {
-        console.error(error);
+  try {
+    if (!getGroqApiKey()) {
+      return res.status(500).json({
+        success: false,
+        error: "GROQ_API_KEY is not configured on the server",
+      });
+    }
 
-        return res.status(500).json({
-          success: false,
-          error: error.message,
-        });
-      }
+    const dataBuffer = fs.readFileSync(filePath);
+    const pdfData = await pdfParse(dataBuffer);
+    const resumeText = (pdfData.text || "").trim();
 
+    if (!resumeText) {
+      return res.status(400).json({
+        success: false,
+        error: "Could not extract readable text from the uploaded PDF.",
+      });
+    }
+
+    const prompt = `You are an expert technical recruiter and ATS resume analyzer.
+Analyze the following resume text and return a JSON object with this exact structure:
+{
+  "role": "Primary best-fit job role (e.g., Full Stack Developer, Java Developer, Data Scientist, DevOps Engineer, Frontend Developer, Backend Developer, Business Analyst, QA Engineer)",
+  "confidence": 85,
+  "score": 78,
+  "top_roles": [
+    { "role": "Primary Role", "confidence": 85 },
+    { "role": "Second Best Role", "confidence": 68 },
+    { "role": "Third Best Role", "confidence": 52 }
+  ],
+  "skills": ["lowercase skill 1", "lowercase skill 2"],
+  "missing_skills": ["missing skill 1 for the primary role", "missing skill 2"],
+  "suggestions": ["Specific actionable improvement 1", "Specific actionable improvement 2"]
+}
+
+Rules:
+- "confidence" and "score" must be numbers between 0 and 100.
+- "top_roles" must contain exactly 3 objects sorted by descending confidence.
+- "skills" should list concrete technical and domain skills actually present in the resume (lowercase).
+- "missing_skills" should list important skills for the predicted primary role that are absent from the resume.
+- "suggestions" should include 3-6 concise, actionable tips (e.g., mention adding GitHub profile link if missing from the resume).
+- Return ONLY valid JSON.
+
+Resume Text:
+${resumeText.slice(0, 12000)}`;
+
+    const rawReply = await callGroqChat({
+      messages: [
+        { role: "system", content: "You are a precise ATS resume analysis engine. Always respond with valid JSON only." },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.2,
+      maxTokens: 1500,
+      jsonMode: true,
+    });
+
+    const cleanedReply = rawReply.replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
+    const parsed = JSON.parse(cleanedReply);
+
+    const result = {
+      role: typeof parsed.role === "string" && parsed.role.trim() ? parsed.role.trim() : "Software Developer",
+      confidence: Number.isFinite(Number(parsed.confidence)) ? Math.min(100, Math.max(0, Number(parsed.confidence))) : 75,
+      score: Number.isFinite(Number(parsed.score)) ? Math.min(100, Math.max(0, Number(parsed.score))) : 70,
+      top_roles: Array.isArray(parsed.top_roles)
+        ? parsed.top_roles.slice(0, 3).map((r) => ({
+            role: String(r?.role || "Software Developer"),
+            confidence: Number.isFinite(Number(r?.confidence)) ? Math.min(100, Math.max(0, Number(r.confidence))) : 50,
+          }))
+        : [],
+      skills: Array.isArray(parsed.skills) ? parsed.skills.map((s) => String(s)) : [],
+      missing_skills: Array.isArray(parsed.missing_skills) ? parsed.missing_skills.map((s) => String(s)) : [],
+      suggestions: Array.isArray(parsed.suggestions) ? parsed.suggestions.map((s) => String(s)) : [],
+    };
+
+    if (result.top_roles.length === 0) {
+      result.top_roles = [{ role: result.role, confidence: result.confidence }];
+    }
+
+    // Save to MongoDB if connection is ready
+    if (mongoose.connection.readyState === 1) {
       try {
-        const result = JSON.parse(stdout);
-
-        // Save to MongoDB if connection is ready
-        if (mongoose.connection.readyState === 1) {
-          try {
-            const dbResult = new Resume({
-              userId,
-              fileName: req.file.originalname,
-              role: result.role,
-              confidence: result.confidence,
-              score: result.score,
-              top_roles: result.top_roles,
-              skills: result.skills,
-              missing_skills: result.missing_skills,
-              suggestions: result.suggestions
-            });
-            await dbResult.save();
-          } catch (dbErr) {
-            console.error("Failed to save analysis to MongoDB:", dbErr);
-          }
-        }
-
-        res.json({
-          success: true,
+        const dbResult = new Resume({
+          userId,
+          fileName: req.file.originalname,
           role: result.role,
           confidence: result.confidence,
           score: result.score,
@@ -374,16 +469,35 @@ app.post("/upload", upload.single("resume"), (req, res) => {
           missing_skills: result.missing_skills,
           suggestions: result.suggestions,
         });
-      } catch (err) {
-        console.error(err);
-
-        res.status(500).json({
-          success: false,
-          error: "Invalid JSON from Python",
-        });
+        await dbResult.save();
+      } catch (dbErr) {
+        console.error("Failed to save analysis to MongoDB:", dbErr);
       }
     }
-  );
+
+    res.json({
+      success: true,
+      role: result.role,
+      confidence: result.confidence,
+      score: result.score,
+      top_roles: result.top_roles,
+      skills: result.skills,
+      missing_skills: result.missing_skills,
+      suggestions: result.suggestions,
+    });
+  } catch (err) {
+    console.error("Resume analysis error:", err);
+    res.status(500).json({
+      success: false,
+      error: err.message || "Failed to analyze resume",
+    });
+  } finally {
+    fs.unlink(filePath, (unlinkErr) => {
+      if (unlinkErr && unlinkErr.code !== "ENOENT") {
+        console.warn("Failed to remove temp resume file:", unlinkErr.message);
+      }
+    });
+  }
 });
 
 app.post("/api/chat", async (req, res) => {
@@ -394,9 +508,9 @@ app.post("/api/chat", async (req, res) => {
     return res.status(400).json({ error: "No message provided" });
   }
 
-  const geminiApiKey = process.env.GEMINI_API_KEY;
+  const groqApiKey = getGroqApiKey();
 
-  if (!geminiApiKey || geminiApiKey === "YOUR_GEMINI_API_KEY_HERE" || geminiApiKey === "") {
+  if (!groqApiKey) {
     // Generate simulated interviewer replies based on candidate message to make it interactive
     const msg = userTranscript.toLowerCase();
     let reply = "That's an interesting point. Can you talk about the time complexity of that approach?";
@@ -415,58 +529,45 @@ app.post("/api/chat", async (req, res) => {
   try {
     const thankYouNameText = userName ? `The candidate's name is ${userName}. Address the candidate by name (e.g. thank them using their name: "Thank you for sharing your background, ${userName}!") when they introduce themselves/share their background.` : "";
     
-    // Construct Gemini contents array containing conversation history
-    let contents = [];
+    // Construct Groq messages array containing conversation history
+    let messages = [];
     if (req.body.history && Array.isArray(req.body.history)) {
-      contents = req.body.history.map(h => ({
-        role: h.role === 'assistant' || h.role === 'model' || h.role === 'Alex' ? 'model' : 'user',
-        parts: [{ text: h.content || h.message || h.text || "" }]
-      })).filter(c => c.parts[0].text !== "");
+      messages = req.body.history.map(h => ({
+        role: h.role === 'assistant' || h.role === 'model' || h.role === 'Alex' ? 'assistant' : 'user',
+        content: h.content || h.message || h.text || ""
+      })).filter(m => m.content !== "");
     }
     
-    // Always append the current user message to contents if not already present
-    if (contents.length === 0 || contents[contents.length - 1].role !== 'user' || contents[contents.length - 1].parts[0].text !== userTranscript) {
-      contents.push({
+    // Always append the current user message to messages if not already present
+    if (messages.length === 0 || messages[messages.length - 1].role !== 'user' || messages[messages.length - 1].content !== userTranscript) {
+      messages.push({
         role: "user",
-        parts: [{ text: userTranscript }]
+        content: userTranscript
       });
     }
 
     // Keep only the last 10 messages of history to avoid token issues and maintain speed
-    if (contents.length > 10) {
-      contents = contents.slice(-10);
+    if (messages.length > 10) {
+      messages = messages.slice(-10);
     }
 
-    const body = {
-      contents: contents,
-      systemInstruction: {
-        parts: [
-          { text: `Role: Alex, SWE Interviewer. Topic: Mock Interview. Start with candidate's profile/introduction/education, then transition to the Two Sum coding challenge. ${thankYouNameText} Guide them through coding it, asking for time/space complexity and code updates. Speak naturally and concisely (1-3 sentences). Do not use markdown, asterisks, or emojis.` }
-        ]
-      },
-      generationConfig: {
-        maxOutputTokens: 80
-      }
-    };
+    const systemPrompt = `Role: Alex, SWE Interviewer. Topic: Mock Interview. Start with candidate's profile/introduction/education, then transition to the Two Sum coding challenge. ${thankYouNameText} Guide them through coding it, asking for time/space complexity and code updates. Speak naturally and concisely (1-3 sentences). Do not use markdown, asterisks, or emojis.`;
 
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-8b:generateContent?key=${geminiApiKey}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(body)
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error("Gemini API Error:", errText);
+    let aiReply;
+    try {
+      aiReply = await callGroqChat({
+        messages: [
+          { role: "system", content: systemPrompt },
+          ...messages
+        ],
+        maxTokens: 120
+      });
+    } catch (apiErr) {
+      console.error("Groq API Error:", apiErr.message);
       return res.json({
         reply: "I'm sorry, I'm having trouble connecting to my neural network right now. Please check the backend console."
       });
     }
-
-    const data = await response.json();
-    let aiReply = data.candidates[0].content.parts[0].text;
 
     // Strip markdown symbols
     aiReply = aiReply.replace(/[*#_`~]/g, "");
@@ -857,8 +958,6 @@ app.post("/api/users/sync-stats", async (req, res) => {
 
 // --- College Study Feature Endpoints ---
 
-const pdfParse = require("pdf-parse");
-
 async function extractTextFromPdfs(paths) {
   if (!paths || paths.length === 0) {
     return "";
@@ -1180,8 +1279,7 @@ app.post("/api/college/analyze", (req, res, next) => {
       });
     }
 
-    const geminiApiKey = process.env.GEMINI_API_KEY;
-    const isMock = !geminiApiKey || geminiApiKey === "YOUR_GEMINI_API_KEY_HERE" || geminiApiKey === "";
+    const isMock = !getGroqApiKey();
 
     if (isMock) {
       // Return simulated mock data if Gemini API key is missing
@@ -1365,26 +1463,17 @@ Respond with a JSON object that has this exact schema (no markdown block wrapper
 }`;
     }
 
-    const body = {
-      contents: [{ parts: [{ text: prompt }] }]
-    };
-
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${geminiApiKey}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(body)
-    });
-
-    if (!response.ok) {
-      const errText = await response.text();
-      console.error("Gemini API Error details:", errText);
-      return res.status(502).json({ success: false, error: "Error communicating with Gemini AI." });
+    let replyText;
+    try {
+      replyText = await callGroqChat({
+        messages: [{ role: "user", content: prompt }],
+        maxTokens: 4096,
+        jsonMode: true
+      });
+    } catch (apiErr) {
+      console.error("Groq API Error details:", apiErr.message);
+      return res.status(502).json({ success: false, error: "Error communicating with Groq AI." });
     }
-
-    const data = await response.json();
-    let replyText = data.candidates[0].content.parts[0].text;
     
     // Strip markdown code block wrapper if present
     replyText = replyText.replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
@@ -1393,7 +1482,7 @@ Respond with a JSON object that has this exact schema (no markdown block wrapper
       const parsedData = JSON.parse(replyText);
       res.json({ success: true, isSimulated: false, data: parsedData });
     } catch (parseErr) {
-      console.error("Failed to parse JSON from Gemini:", replyText);
+      console.error("Failed to parse JSON from Groq:", replyText);
       res.status(500).json({ success: false, error: "Failed to parse a structured response from the AI. Please try again." });
     }
   } catch (error) {
@@ -1437,8 +1526,7 @@ app.post("/api/study-plan", async (req, res) => {
       return res.status(400).json({ success: false, error: "Missing required fields: goal, level, hours, daysLeft" });
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
+    if (!getGroqApiKey()) {
       return res.json({ success: false, error: "No AI API key configured" });
     }
 
@@ -1465,24 +1553,18 @@ Return a JSON object with this exact structure:
 Generate a maximum of ${Math.min(daysLeft, 30)} days. Each day should have ${Math.ceil(hours / 2)} time slots of 2 hours each.
 Focus extra time on weak topics. Make tips specific and actionable. Return ONLY valid JSON, no markdown.`;
 
-    const geminiRes = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: prompt }] }],
-          generationConfig: { temperature: 0.7, maxOutputTokens: 8192 }
-        })
-      }
-    );
-
-    if (!geminiRes.ok) {
+    let rawText;
+    try {
+      rawText = await callGroqChat({
+        messages: [{ role: "user", content: prompt }],
+        temperature: 0.7,
+        maxTokens: 4096,
+        jsonMode: true
+      });
+    } catch (apiErr) {
+      console.error("Groq API Error:", apiErr.message);
       return res.json({ success: false, error: "AI service unavailable" });
     }
-
-    const geminiData = await geminiRes.json();
-    const rawText = geminiData.candidates?.[0]?.content?.parts?.[0]?.text || "";
     
     // Extract JSON from response
     const jsonMatch = rawText.match(/\{[\s\S]*\}/);
@@ -1763,7 +1845,7 @@ app.get("/api/admin/system-health", verifyAdmin, async (req, res) => {
     await checkChatbot();
 
     // 3. Check environment configuration values
-    const hasGeminiKey = !!process.env.GEMINI_API_KEY;
+    const hasGroqKey = !!getGroqApiKey();
     const hasHfToken = !!process.env.HF_TOKEN;
 
     // 4. Server details
@@ -1782,7 +1864,7 @@ app.get("/api/admin/system-health", verifyAdmin, async (req, res) => {
           error: chatbotError
         },
         apis: {
-          gemini: hasGeminiKey ? "configured" : "missing",
+          groq: hasGroqKey ? "configured" : "missing",
           huggingface: hasHfToken ? "configured" : "missing"
         },
         server: {
